@@ -5,7 +5,7 @@
 #   ./deploy.sh
 #
 # Needs: the Node API already deployed (it owns the S3 bucket and the SQS queue),
-#        GROQ_API_KEY in ai/.env, and the Aiven DB_* values in ../api/.env.prod.
+#        OPENROUTER_API_KEY in ai/.env, and the Aiven DB_* values in ../api/.env.prod.
 # Secrets are read from those files and sent only to Lambda; they are never printed or committed.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -82,9 +82,10 @@ from dotenv import dotenv_values
 ai, api = dotenv_values(".env"), dotenv_values("../api/.env.prod")
 variables = {
     "S3_BUCKET_NAME": os.environ["BUCKET"],
-    "GROQ_API_KEY": ai["GROQ_API_KEY"],
-    "GROQ_MODEL": ai.get("GROQ_MODEL") or "openai/gpt-oss-20b",
-    "BEDROCK_MODEL_ID": ai.get("BEDROCK_MODEL_ID") or "",   # empty = Groq only
+    "OPENROUTER_API_KEY": ai.get("OPENROUTER_API_KEY"),
+    "OPENROUTER_MAP_MODEL": ai.get("OPENROUTER_MAP_MODEL") or "anthropic/claude-haiku-5.5",
+    "OPENROUTER_REDUCE_MODEL": ai.get("OPENROUTER_REDUCE_MODEL") or "qwen/qwen3.5-27b",
+    "BEDROCK_MODEL_ID": ai.get("BEDROCK_MODEL_ID") or "",   # empty = OpenRouter only
     "DB_HOST": api["DB_HOST"], "DB_PORT": api["DB_PORT"], "DB_USER": api["DB_USER"],
     "DB_PASSWORD": api["DB_PASSWORD"], "DB_NAME": api["DB_NAME"], "DB_SSLMODE": "require",
 }

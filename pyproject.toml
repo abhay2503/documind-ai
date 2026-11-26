@@ -9,13 +9,12 @@ dependencies = [
     "transformers==5.23.0",
     "torch==2.15.0",
     "torchvision==0.29.2",
-    "groq",
     "langchain-aws",
-    "langchain-groq",
     "pydantic",
     "boto3==1.44.3",
     "python-dotenv",
     "psycopg[binary]==3.3.9",
+    "langchain-openai>=1.8.5",
 ]
 
 # CPU-only torch (much smaller download)
@@ -27,6 +26,11 @@ explicit = true
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
 
 [tool.uv]
 package = false

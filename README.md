@@ -11,7 +11,7 @@
 
 ```bash
 cd ai
-cp .env.example .env          # put your Groq key in .env
+cp .env.example .env          # put your OpenRouter key in .env
 uv sync
 ```
 

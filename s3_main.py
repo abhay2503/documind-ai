@@ -19,12 +19,12 @@ from docling.chunking import HybridChunker
 from docling.document_converter import DocumentConverter
 from dotenv import load_dotenv
 from langchain_aws import ChatBedrockConverse
-from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 from hierarchical.postprocessor import ResultPostprocessor   # pip: docling-hierarchical-pdf
 from transformers import AutoTokenizer
 
-from mapreduce import FINAL_MAX, MAP_MAX_OUTPUT, estimate_tokens, summarize_large
+import openrouter
+from mapreduce import FINAL_MAX, estimate_tokens, summarize_large
 
 # ---------------------------------------------------------------
 # Settings come from .env (never hardcoded in the code)
@@ -34,8 +34,7 @@ load_dotenv()
 BUCKET = os.environ["S3_BUCKET_NAME"]
 REGION = os.environ.get("AWS_REGION", "ap-south-1")
 ENDPOINT = os.environ.get("LOCAL_AWS_ENDPOINT") or None   # LocalStack locally, empty on real AWS
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "")    # empty = use Groq only
+BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "")    # empty = use OpenRouter only
 
 # ---------------------------------------------------------------
 # Create clients and load AI models ONCE (slow), reuse them for every document
@@ -44,7 +43,6 @@ s3 = boto3.client("s3", region_name=REGION, endpoint_url=ENDPOINT)
 converter = DocumentConverter()
 tokenizer = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")
 chunker = HybridChunker(tokenizer=tokenizer, max_tokens=512, merge_peers=True)
-groq_llm = ChatGroq(model=GROQ_MODEL, temperature=0)   # reads GROQ_API_KEY from .env
 
 if BEDROCK_MODEL_ID:
     # Main model: Claude on AWS Bedrock (no endpoint_url: Bedrock is always real AWS, never LocalStack)
@@ -104,23 +102,21 @@ STYLES = {
 }
 
 
-# Same model, but now it must answer with a SummaryResult instead of free text
-# json_schema + strict: Groq forces the answer to match SummaryResult exactly
-# (the default "tool calling" mode let gpt-oss reply in plain markdown instead -> error 400)
-groq_structured = groq_llm.with_structured_output(SummaryResult, method="json_schema", strict=True)
+# OpenRouter (reads OPENROUTER_API_KEY, OPENROUTER_MAP_MODEL, OPENROUTER_REDUCE_MODEL from .env)
+# Final / reduce call: must answer with a SummaryResult (strict json_schema) instead of free text
+openrouter_structured = openrouter.reduce_model(SummaryResult)
 
 if bedrock_llm:
-    # Try Bedrock first. If it fails (throttled, down, timeout...), LangChain calls Groq instead.
+    # Try Bedrock first. If it fails (throttled, down, timeout...), LangChain calls OpenRouter instead.
     # json_schema = Bedrock's native JSON output (newer Claude models reject the old "forced tool" way)
     bedrock_structured = bedrock_llm.with_structured_output(SummaryResult, method="json_schema")
-    structured_llm = bedrock_structured.with_fallbacks([groq_structured])
+    structured_llm = bedrock_structured.with_fallbacks([openrouter_structured])
 else:
-    structured_llm = groq_structured
+    structured_llm = openrouter_structured
 
-# Map step (long documents): plain text notes, short answers, little "thinking" so the token budget holds
-_map_options = {"reasoning_effort": "low"} if GROQ_MODEL.startswith("openai/gpt-oss") else {}
-groq_map_llm = ChatGroq(model=GROQ_MODEL, temperature=0, max_tokens=MAP_MAX_OUTPUT, **_map_options)
-map_llm = bedrock_llm.with_fallbacks([groq_map_llm]) if bedrock_llm else groq_map_llm
+# Map step (long documents): plain text notes, short answers so the token budget holds
+openrouter_map_llm = openrouter.map_model()
+map_llm = bedrock_llm.with_fallbacks([openrouter_map_llm]) if bedrock_llm else openrouter_map_llm
 
 
 # ---------------------------------------------------------------
@@ -184,7 +180,11 @@ def make_notes(text):
          "Keep the section headings that matter. Do not add anything that is not in the text.\n\n"
          + text),
     ]
-    return map_llm.invoke(messages).content
+    response = map_llm.invoke(messages)
+    # Which model (and provider, when the response says) answered. Never the text itself.
+    info = response.response_metadata or {}
+    print(f"    answered by model={info.get('model_name', '?')} provider={info.get('provider', 'n/a')}")
+    return response.content
 
 
 def summarize(chunks, style):

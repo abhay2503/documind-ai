@@ -11,7 +11,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /bin/uv
 # 1) Install the Python packages (exact versions from uv.lock, CPU-only torch)
 COPY pyproject.toml uv.lock /build/
 RUN cd /build \
- && uv export --frozen --no-hashes -o requirements.txt \
+ && uv export --frozen --no-dev --no-hashes -o requirements.txt \
  && uv pip install --system --no-cache --python /var/lang/bin/python3.12 \
       --index-strategy unsafe-best-match \
       --extra-index-url https://download.pytorch.org/whl/cpu \
@@ -39,7 +39,7 @@ print('build check:', len(DocumentConverter().convert('/check/small.pdf').docume
  && rm -rf /check /tmp/.cache
 
 # 5) Our code (last, because it changes most often -> faster rebuilds)
-COPY s3_main.py db.py handler.py errors.py mapreduce.py ${LAMBDA_TASK_ROOT}/
+COPY s3_main.py db.py handler.py errors.py mapreduce.py openrouter.py ${LAMBDA_TASK_ROOT}/
 
 # Lambda calls handler.py -> handler(event, context)
 CMD ["handler.handler"]

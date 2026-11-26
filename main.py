@@ -3,10 +3,11 @@ import sys
 from docling.chunking import HybridChunker
 from docling.document_converter import DocumentConverter
 from dotenv import load_dotenv
-from groq import Groq
 from transformers import AutoTokenizer
 
-load_dotenv()  # reads GROQ_API_KEY from the .env file
+import openrouter
+
+load_dotenv()  # reads OPENROUTER_API_KEY from the .env file
 
 pdf_path = sys.argv[1]
 
@@ -30,10 +31,7 @@ print("First chunk:\n", chunks[0])
 # 3. chunks -> LLM -> summary
 text = "\n\n".join(chunks)
 
-client = Groq()
-response = client.chat.completions.create(
-    model="openai/gpt-oss-20b",
-    messages=[{"role": "user", "content": "Summarize this document:\n\n" + text}],
-)
+llm = openrouter.map_model(max_tokens=None)  # plain-text model, no output cap here
+response = llm.invoke([("human", "Summarize this document:\n\n" + text)])
 
-print("\nSUMMARY:\n", response.choices[0].message.content)
+print("\nSUMMARY:\n", response.content)

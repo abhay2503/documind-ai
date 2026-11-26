@@ -56,9 +56,10 @@ Think of "token" as roughly a word piece. These are the rules we set:
       The final request may read at most 5000 tokens of notes.
       If notes are bigger, shrink them again.
 
-  TPM_BUDGET = 7000
-      We allow ourselves 7000 tokens per minute.
-      The real limit is 8000; the extra 1000 is a safety cushion.
+  MAP_WORKERS = 4
+      Up to 4 MAP requests run at the same time (one Lambda invocation).
+      There is NO tokens-per-minute budget any more: the only limit we
+      set ourselves is how many requests are in flight at once.
 
   SAFETY_FACTOR = 1.3
       Our token counter counts a bit LESS than the LLM does,
@@ -71,17 +72,17 @@ Think of "token" as roughly a word piece. These are the rules we set:
   MAX_ROUNDS = 3
       Notes can be shrunk at most 3 times.
 
-  RETRIES_ON_429 = 3
-      If the provider says "too many requests" (HTTP 429), wait and retry
-      up to 3 times.
+  MAX_RETRIES = 3
+      A call that fails with 429, 500, 502, 503, 504 or a timeout is retried
+      up to 3 times (waiting Retry-After, or 2s/4s/8s with jitter).
+      Other errors (bad key, bad request, wrong model) fail immediately.
 
-  Small helper numbers (just size estimates for the instructions/answer):
-      MAP_PROMPT_TOKENS = 300, MAP_MAX_OUTPUT = 700, FINAL_OVERHEAD = 1500
+  MAP_MAX_OUTPUT = 700
+      The most tokens one MAP answer may have.
 
 Why the numbers work:
-  One MAP request   = 3000 text + 300 instructions + 700 answer = 4000 (fits 7000)
-  The FINAL request = 5000 notes + 1500 instructions/answer     = 6500 (fits 7000)
-  So any single request always fits inside the per-minute budget.
+  Every request is small (3000 tokens of text for MAP, 5000 of notes for FINAL),
+  so each one fits easily in the model's context.
 
 
 5. THE PARTS OF THE CODE
@@ -93,21 +94,16 @@ make_batches
     Puts chunks together into groups, keeping the document order, so each
     group stays under the 3000-token limit.
 
-RateLimiter
-    The "traffic police". Remembers what we spent in the last 60 seconds.
-    If the next request would go over 7000, it waits until enough time has
-    passed.
-
-paced_call
-    Makes one LLM call, but first asks the RateLimiter for permission.
-    If the provider still answers 429, it waits and tries again (max 3 times).
-    Any other error is raised to the caller.
+call_with_retry
+    Makes one LLM call. If it fails with a temporary error (429, 5xx,
+    timeout) it waits and tries again (max 3 retries), on its own thread,
+    so the other workers keep going. Other errors are raised at once.
 
 summarize_large
     The main function that does the whole thing:
       1. Make batches
       2. Check the number of MAP calls is not above 12 (else error)
-      3. MAP each batch (with pacing) to get notes
+      3. MAP each batch (up to MAP_WORKERS at a time, results in order) to get notes
       4. If notes are bigger than 5000, repeat from step 1 (max 3 rounds)
       5. REDUCE: send all notes in one final call and return the summary
 
@@ -128,16 +124,16 @@ Q: Why map-reduce?
 A: The document is bigger than one request allows, so I split it, summarize the
    parts, then summarize the summaries.
 
-Q: Why a rate limiter?
-A: The free tier allows only 8000 tokens per minute. Sending requests too fast
-   gives HTTP 429 errors. The limiter waits so we stay under 7000.
+Q: Why no local rate limiter any more?
+A: It was made for Groq's 8000 tokens/minute. OpenRouter has no fixed limit like
+   that, so we cap concurrency (MAP_WORKERS) and retry 429/5xx per call instead.
 
 Q: Why a safety factor of 1.3?
 A: Our tokenizer counts fewer tokens than the LLM's, so we increase the
    estimate to avoid going over the limit.
 
 Q: Why a limit of 12 map calls?
-A: Each paced call takes time and AWS Lambda has a 900-second timeout. Better
+A: Each call takes time and AWS Lambda has a 900-second timeout. Better
    to fail fast than to run out of time after many minutes.
 
 Q: Why does the file have no model code?
