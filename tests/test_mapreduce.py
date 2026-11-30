@@ -9,11 +9,14 @@ import mapreduce
 from errors import DocumentTooLargeError
 from mapreduce import (
     FINAL_MAX,
-    MAP_BATCH_MAX,
+    MAP_BATCH_CEILING,
     MAX_MAP_CALLS,
     MAX_RETRIES,
     call_with_retry,
     retry_wait,
+    make_batches,
+    plan_map_calls,
+    split_batches,
     summarize_large,
 )
 
@@ -24,6 +27,12 @@ def count_words(text):
 
 def chunk(words):
     return " ".join(["word"] * words)
+
+
+def parts(n, per_call=4000):
+    """n texts named part0..part{n-1}, each ~per_call est. tokens (a text's size is its length / 3, see estimate_tokens).
+    Used with n in the call table (4, 6, 12) the document gets exactly n map calls, one text each."""
+    return [f"part{i} " + chunk(int(per_call * 3 / 5)) for i in range(n)]
 
 
 def run(texts, map_invoke, final_invoke, **options):
@@ -63,7 +72,7 @@ def flaky(*failures, result="ok"):
 # Existing behaviour (map -> reduce, document size protection)
 # ---------------------------------------------------------------
 def test_map_then_reduce_in_document_order():
-    texts = [f"part{i} " + chunk(1000) for i in range(4)]
+    texts = [f"part{i} " + chunk(1000) for i in range(4)]     # ~6,700 est. tokens: the table gives 2 map calls
     mapped, reduced = [], []
 
     def map_invoke(text):
@@ -75,16 +84,19 @@ def test_map_then_reduce_in_document_order():
         return {"summary": "done"}
 
     assert run(texts, map_invoke, final_invoke) == {"summary": "done"}
-    assert len(mapped) == 4                      # 1000 words * 1.3 -> one chunk per batch
-    assert reduced == ["notes for part0\n\nnotes for part1\n\nnotes for part2\n\nnotes for part3"]
+    assert len(mapped) == 2                      # 2 map calls, not one per chunk
+    assert [m.split()[0] for m in mapped] == ["part0", "part2"]        # each call reads consecutive chunks, in order
+    assert all(f"part{i}" in " ".join(mapped) for i in range(4))
+    assert reduced == ["notes for part0\n\nnotes for part2"]
 
 
 def test_limits_are_unchanged():
-    assert (MAP_BATCH_MAX, FINAL_MAX, MAX_MAP_CALLS) == (3000, 5000, 12)
+    assert (FINAL_MAX, MAX_MAP_CALLS) == (5000, 12)                  # the 12-call limit must never change
+    assert MAP_BATCH_CEILING == 8000
 
 
 def test_too_many_map_calls_fails_before_calling_the_model():
-    texts = [chunk(MAP_BATCH_MAX)] * (MAX_MAP_CALLS + 1)
+    texts = [chunk(MAP_BATCH_CEILING)] * (MAX_MAP_CALLS + 1)
     calls = []
     with pytest.raises(DocumentTooLargeError):
         run(texts, calls.append, calls.append)
@@ -98,10 +110,9 @@ def test_notes_that_stay_too_big_raise_document_too_large():
 
 
 def test_reduce_gets_the_notes_and_returns_its_result_unchanged():
-    texts = [chunk(1000)] * 2
     seen = []
-    result = run(texts, lambda text: "n", lambda notes: seen.append(notes) or {"s": 1})
-    assert result == {"s": 1} and seen == ["n\n\nn"]
+    result = run(parts(4), lambda text: "n", lambda notes: seen.append(notes) or {"s": 1})
+    assert result == {"s": 1} and seen == ["n\n\nn\n\nn\n\nn"]
 
 
 # ---------------------------------------------------------------
@@ -146,7 +157,7 @@ def wait_started(gate, count):
 
 
 def test_four_map_calls_run_at_the_same_time_and_a_fifth_waits_for_a_free_slot():
-    texts = [f"part{i} " + chunk(1000) for i in range(6)]
+    texts = parts(6)
     gate = Gate()
     thread, out = start_in_background(texts, gate, workers=4)
 
@@ -161,7 +172,7 @@ def test_four_map_calls_run_at_the_same_time_and_a_fifth_waits_for_a_free_slot()
 
 
 def test_a_fifth_call_starts_as_soon_as_one_slot_frees():
-    texts = [f"part{i} " + chunk(1000) for i in range(5)]
+    texts = parts(6)
     first_done, release_rest = threading.Event(), threading.Event()
     started, lock = [], threading.Lock()
 
@@ -185,11 +196,11 @@ def test_a_fifth_call_starts_as_soon_as_one_slot_frees():
     assert "part4" in started                          # started while parts 1-3 are still running
     release_rest.set()
     thread.join(5)
-    assert out["r"] == "n0\n\nn1\n\nn2\n\nn3\n\nn4"
+    assert out["r"] == "n0\n\nn1\n\nn2\n\nn3\n\nn4\n\nn5"
 
 
 def test_never_more_than_the_workers_active_even_with_many_batches():
-    texts = [f"part{i} " + chunk(1000) for i in range(10)]
+    texts = parts(12)
     active, peak, lock = 0, 0, threading.Lock()
 
     def map_invoke(text):
@@ -211,7 +222,7 @@ def test_map_workers_default_is_four():
 
 
 def test_results_keep_batch_order_even_when_later_calls_finish_first():
-    texts = [f"part{i} " + chunk(1000) for i in range(4)]
+    texts = parts(4)
 
     def map_invoke(text):
         index = int(text.split()[0][-1])
@@ -232,7 +243,7 @@ def test_there_is_no_tpm_limiter():
 def test_huge_requests_are_never_delayed_by_a_token_budget(monkeypatch):
     monkeypatch.setenv("TPM_BUDGET", "7000")          # the old setting is ignored
     sleeps = []
-    texts = [chunk(MAP_BATCH_MAX // 2)] * 8           # ~30k tokens in total: the old limiter would wait minutes
+    texts = parts(12)                                 # ~48k tokens in total: the old limiter would wait minutes
     summarize_large(texts, map_invoke=lambda t: "n", final_invoke=lambda n: n,
                     count_tokens=count_words, sleep=sleeps.append)
     assert sleeps == []
@@ -301,7 +312,7 @@ def test_retries_are_bounded():
 
 
 def test_a_429_in_one_worker_does_not_make_the_others_wait():
-    texts = [f"part{i} " + chunk(1000) for i in range(4)]
+    texts = parts(4)
     done_times, lock = {}, threading.Lock()
     start = time.monotonic()
     retried = threading.Event()
@@ -323,7 +334,7 @@ def test_a_429_in_one_worker_does_not_make_the_others_wait():
 
 
 def test_one_permanently_failed_map_call_fails_the_document_and_nothing_is_dropped():
-    texts = [f"part{i} " + chunk(1000) for i in range(4)]
+    texts = parts(4)
 
     def map_invoke(text):
         if text.startswith("part1"):
@@ -352,8 +363,119 @@ def test_reduce_call_is_retried_too():
 
 def test_logs_never_contain_document_text_or_secrets(capsys):
     secret = "TOPSECRET-DOCUMENT-TEXT"
-    texts = [secret + " " + chunk(1000)] * 2
+    texts = [secret + " " + chunk(2700)] * 2           # ~9,000 est. tokens: 2 map calls
     run(texts, flaky(HttpError(429), result="notes"), lambda n: n, workers=1)
     out = capsys.readouterr().out
     assert "map r1 1/2: start" in out and "done in" in out and "retry 1/3" in out and "HTTP 429" in out
     assert secret not in out
+
+
+# ---------------------------------------------------------------
+# Dynamic map calls: the call count follows the document size
+# ---------------------------------------------------------------
+@pytest.mark.parametrize("tokens, calls", [
+    (1, 1), (5_000, 1), (5_001, 2), (10_000, 2), (10_001, 4), (20_000, 4), (20_001, 6),
+    (30_000, 6), (30_001, 8), (40_000, 8), (40_001, 12), (500_000, 12),
+])
+def test_call_count_follows_the_table(tokens, calls):
+    assert plan_map_calls(tokens) == calls
+
+
+def test_the_call_count_never_exceeds_the_limit():
+    assert max(plan_map_calls(t) for t in range(0, 2_000_000, 997)) == MAX_MAP_CALLS == 12
+
+
+def test_split_keeps_order_never_cuts_a_text_and_gives_at_most_n_groups():
+    texts = [f"t{i}" for i in range(23)]
+    sizes = [100 + (i * 37) % 90 for i in range(23)]
+    for calls in (1, 2, 4, 6, 8, 12):
+        groups = split_batches(texts, sizes, calls)
+        assert 1 <= len(groups) <= calls
+        assert [t for group, _ in groups for t in group] == texts                 # same texts, same order
+        assert [tokens for _, tokens in groups] == [sum(sizes[texts.index(t)] for t in g) for g, _ in groups]
+
+
+def test_split_is_roughly_even():
+    texts, sizes = [f"t{i}" for i in range(40)], [500] * 40
+    groups = split_batches(texts, sizes, 4)
+    assert [len(g) for g, _ in groups] == [10, 10, 10, 10]
+
+
+def test_a_text_is_never_split_even_if_it_is_bigger_than_a_group():
+    groups = split_batches(["big", "a", "b"], [9000, 10, 10], 3)
+    assert [g for g, _ in groups][0] == ["big"]
+
+
+def test_batches_follow_the_table_for_real_texts():
+    for n in (4, 6, 12):
+        texts = parts(n)
+        sizes = [mapreduce.estimate_tokens(t, count_words) for t in texts]
+        assert len(make_batches(texts, sizes)) == n
+
+
+def test_a_small_document_over_the_direct_limit_gets_two_calls_not_many():
+    texts = [chunk(500)] * 10                          # ~8,300 est. tokens in 10 small chunks
+    calls = []
+    run(texts, lambda t: calls.append(t) or "n", lambda n: n)
+    assert len(calls) == 2
+
+
+def test_the_ceiling_raises_the_call_count_but_never_past_the_limit(monkeypatch):
+    monkeypatch.setattr(mapreduce, "MAP_BATCH_CEILING", 2000)
+    texts = [chunk(300)] * 40                          # ~20,000 est. tokens: the table alone would give 4 calls
+    sizes = [mapreduce.estimate_tokens(t, count_words) for t in texts]
+    batches = make_batches(texts, sizes)
+    assert len(batches) == 10 and all(tokens <= 2000 for _, tokens in batches)
+
+
+def test_a_document_too_big_for_12_calls_is_rejected_before_any_call():
+    texts = [chunk(1000)] * 100                        # ~167k est. tokens > 12 calls x 8,000
+    calls = []
+    with pytest.raises(DocumentTooLargeError):
+        run(texts, calls.append, calls.append)
+    assert calls == []
+
+
+def test_tokens_are_counted_once_per_chunk_in_the_first_round():
+    texts = parts(6)
+    counted = []
+    summarize_large(texts, map_invoke=lambda t: "n", final_invoke=lambda n: n,
+                    count_tokens=lambda t: counted.append(t) or len(t.split()), sleep=lambda s: None)
+    assert [c for c in counted if c.startswith("part")].__len__() == 6          # not 12 or 18
+
+
+def test_given_sizes_are_not_counted_again():
+    texts = parts(4)
+    counted = []
+    summarize_large(texts, map_invoke=lambda t: "n", final_invoke=lambda n: n,
+                    count_tokens=lambda t: counted.append(t) or 1, sleep=lambda s: None, sizes=[4000] * 4)
+    assert not [c for c in counted if c.startswith("part")]
+
+
+def test_stats_report_the_calls_and_times():
+    stats = {}
+    run(parts(4), lambda t: "n", lambda n: n, stats=stats)
+    assert stats["map_calls"] == 4 and stats["map_seconds"] >= 0 and stats["reduce_seconds"] >= 0
+
+
+class DictCache:
+    def __init__(self, notes=None):
+        self.notes, self.puts = dict(notes or {}), []
+
+    def get(self, round_number, number, text):
+        return self.notes.get((round_number, number, text))
+
+    def put(self, round_number, number, text, notes):
+        self.puts.append((round_number, number))
+        self.notes[(round_number, number, text)] = notes
+
+
+def test_cached_notes_skip_the_map_call_and_new_notes_are_saved():
+    texts = parts(4)
+    first_batch = "\n\n".join(texts[:1])
+    cache = DictCache({(1, 1, first_batch): "cached"})
+    called = []
+    result = run(texts, lambda t: called.append(t.split()[0]) or "n", lambda n: n, note_cache=cache)
+    assert result == "cached\n\nn\n\nn\n\nn"
+    assert called == ["part1", "part2", "part3"] or sorted(called) == ["part1", "part2", "part3"]
+    assert sorted(cache.puts) == [(1, 2), (1, 3), (1, 4)]

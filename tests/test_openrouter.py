@@ -105,7 +105,7 @@ def test_models_can_be_changed_in_env(monkeypatch):
 
 
 @pytest.mark.parametrize("status, expected", [
-    (400, REQUEST_REJECTED), (401, SERVICE_UNAVAILABLE), (402, None), (404, SERVICE_UNAVAILABLE),
+    (400, REQUEST_REJECTED), (401, SERVICE_UNAVAILABLE), (402, SERVICE_UNAVAILABLE), (404, SERVICE_UNAVAILABLE),
     (413, TOO_LARGE), (429, None), (502, None),
 ])
 def test_openrouter_http_errors_are_classified(status, expected):

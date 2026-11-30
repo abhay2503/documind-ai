@@ -43,6 +43,7 @@ _NON_RETRYABLE = {
     401: SERVICE_UNAVAILABLE,   # bad or missing API key (our configuration, not the user's)
     403: SERVICE_UNAVAILABLE,
     404: SERVICE_UNAVAILABLE,   # model not found
+    402: SERVICE_UNAVAILABLE,   # out of OpenRouter credits (our account, not the user's)
 }
 # Deliberately NOT listed: 408, 409, 429 (rate limit that clears), 5xx -> these are retried.
 

@@ -18,9 +18,12 @@ from pydantic import BaseModel, Field
 
 import db
 from errors import classify
-from s3_main import process   # models load once here, reused on warm Lambda calls
+from s3_main import cleanup_cache, process   # models load once here, reused on warm Lambda calls
+from timing import Timings
 
-MAX_ATTEMPTS = 3   # must match the queue's maxReceiveCount (after 3 tries SQS moves it to the DLQ)
+MAX_ATTEMPTS = 1   # one try: if processing fails, the job is marked 'failed' (with a message) right away.
+                   # No SQS retry loop, so a job never sits in 'queued' for 90 minutes. (The queue still allows
+                   # 3 receives, which only matters for errors BEFORE processing, e.g. PostgreSQL being down.)
 
 
 # ---------------------------------------------------------------
@@ -52,6 +55,8 @@ def handle_record(record):
 
     if job["status"] in ("completed", "failed"):
         print(f"[{job_id}] already {job['status']}, nothing to do")   # duplicate message
+        if job["status"] == "completed":
+            cleanup_cache(job_id)   # sweep anything a crashed worker left behind (does nothing if already clean)
         return
 
     # 2. queued -> processing (only one worker can win this)
@@ -61,11 +66,14 @@ def handle_record(record):
 
     print(f"[{job_id}] processing {job['s3_key']} ({job['summary_style']})")
 
-    # 3. Do the work, then save the result
+    # 3. Do the work, then save the result. job_id turns on the temporary S3 cache: a job that is picked up
+    #    again (stuck-job takeover) continues where the last try stopped. The cache is NOT deleted on failure.
+    timings = Timings()
     try:
-        summary = process(job["s3_key"], job["summary_style"])
+        summary = process(job["s3_key"], job["summary_style"], job_id=job_id, timings=timings)
     except Exception as error:
         print(f"[{job_id}] error: {type(error).__name__}: {error}")
+        timings.report(job_id)
 
         # Permanent error (e.g. document too large for the model): retrying can never work.
         # Mark the job failed and return normally, so SQS deletes the message.
@@ -87,8 +95,13 @@ def handle_record(record):
         db.release_job(job_id)
         raise
 
-    db.complete_job(job_id, summary.model_dump())
+    with timings.stage("db_persist"):
+        db.complete_job(job_id, summary.model_dump())
     print(f"[{job_id}] completed")
+    timings.report(job_id)
+
+    # Only now (result saved AND status = completed) the cache is not needed any more. Never raises.
+    cleanup_cache(job_id)
 
 
 # ---------------------------------------------------------------

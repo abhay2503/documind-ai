@@ -61,6 +61,10 @@ aws iam put-role-policy --role-name $ROLE --policy-name worker-access --policy-d
   \"Version\": \"2012-10-17\",
   \"Statement\": [
     {\"Effect\": \"Allow\", \"Action\": \"s3:GetObject\", \"Resource\": \"arn:aws:s3:::$BUCKET/documents/*\"},
+    {\"Effect\": \"Allow\", \"Action\": [\"s3:GetObject\", \"s3:PutObject\", \"s3:DeleteObject\"],
+     \"Resource\": \"arn:aws:s3:::$BUCKET/cache/*\"},
+    {\"Effect\": \"Allow\", \"Action\": \"s3:ListBucket\", \"Resource\": \"arn:aws:s3:::$BUCKET\",
+     \"Condition\": {\"StringLike\": {\"s3:prefix\": \"cache/*\"}}},
     {\"Effect\": \"Allow\",
      \"Action\": [\"sqs:ReceiveMessage\", \"sqs:DeleteMessage\", \"sqs:GetQueueAttributes\", \"sqs:ChangeMessageVisibility\"],
      \"Resource\": \"$QUEUE_ARN\"},
@@ -86,6 +90,9 @@ variables = {
     "OPENROUTER_MAP_MODEL": ai.get("OPENROUTER_MAP_MODEL") or "anthropic/claude-haiku-5.5",
     "OPENROUTER_REDUCE_MODEL": ai.get("OPENROUTER_REDUCE_MODEL") or "qwen/qwen3.5-27b",
     "BEDROCK_MODEL_ID": ai.get("BEDROCK_MODEL_ID") or "",   # empty = OpenRouter only
+    # Map-reduce tuning (same defaults as the code). MAX_MAP_CALLS is fixed at 12 in mapreduce.py.
+    "MAP_WORKERS": ai.get("MAP_WORKERS") or "4",
+    "MAP_BATCH_CEILING": ai.get("MAP_BATCH_CEILING") or "8000",
     "DB_HOST": api["DB_HOST"], "DB_PORT": api["DB_PORT"], "DB_USER": api["DB_USER"],
     "DB_PASSWORD": api["DB_PASSWORD"], "DB_NAME": api["DB_NAME"], "DB_SSLMODE": "require",
 }
@@ -96,9 +103,9 @@ json.dump({"Variables": variables}, open(sys.argv[1], "w"))
 EOF
 
 # ---------------------------------------------------------------
-# 4. Lambda function (3 GB memory for Docling, 15 min = Lambda maximum)
+# 4. Lambda function (8 GB memory = more CPU for Docling/OCR, 15 min = Lambda maximum)
 # ---------------------------------------------------------------
-SETTINGS=(--role $ROLE_ARN --memory-size 3008 --timeout 900 --ephemeral-storage Size=2048
+SETTINGS=(--role $ROLE_ARN --memory-size 8192 --timeout 900 --ephemeral-storage Size=2048
           --environment file://$ENV_FILE)
 
 if aws lambda get-function --function-name $FUNCTION >/dev/null 2>&1; then
@@ -115,6 +122,27 @@ else
   echo "created Lambda $FUNCTION"
 fi
 aws lambda wait function-updated-v2 --function-name $FUNCTION
+
+# ---------------------------------------------------------------
+# 4b. S3 lifecycle: abandoned cache/ objects (jobs that never finished) expire after 7 days.
+#     The bucket has other rules too (made by the API stack) and put-bucket-lifecycle-configuration REPLACES
+#     the whole configuration, so: read it, add/replace ONLY our rule, write it back.
+# ---------------------------------------------------------------
+CURRENT_LIFECYCLE=$(mktemp)
+NEW_LIFECYCLE=$(mktemp)
+aws s3api get-bucket-lifecycle-configuration --bucket $BUCKET > $CURRENT_LIFECYCLE 2>/dev/null \
+  || echo '{"Rules": []}' > $CURRENT_LIFECYCLE   # a bucket with no rules makes this call fail
+python3 - $CURRENT_LIFECYCLE $NEW_LIFECYCLE <<'PYEOF'
+import json, sys
+config = json.load(open(sys.argv[1]))
+rules = [r for r in config.get("Rules", []) if r.get("ID") != "docmind-cache-expiry"]
+rules.append({"ID": "docmind-cache-expiry", "Status": "Enabled", "Filter": {"Prefix": "cache/"},
+              "Expiration": {"Days": 7}, "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}})
+json.dump({"Rules": rules}, open(sys.argv[2], "w"))
+PYEOF
+aws s3api put-bucket-lifecycle-configuration --bucket $BUCKET --lifecycle-configuration file://$NEW_LIFECYCLE
+rm -f $CURRENT_LIFECYCLE $NEW_LIFECYCLE
+echo "cache/ objects expire after 7 days"
 
 # ---------------------------------------------------------------
 # 5. SQS -> Lambda: 1 message at a time, failed messages retried, max 2 Lambdas at once

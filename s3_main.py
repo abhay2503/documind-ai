@@ -12,6 +12,7 @@ Run:
 import os
 import sys
 import tempfile
+import time
 
 import boto3
 from botocore.exceptions import ClientError
@@ -24,7 +25,9 @@ from hierarchical.postprocessor import ResultPostprocessor   # pip: docling-hier
 from transformers import AutoTokenizer
 
 import openrouter
+from cache import JobCache
 from mapreduce import FINAL_MAX, estimate_tokens, summarize_large
+from timing import Timings
 
 # ---------------------------------------------------------------
 # Settings come from .env (never hardcoded in the code)
@@ -39,6 +42,7 @@ BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "")    # empty = use OpenR
 # ---------------------------------------------------------------
 # Create clients and load AI models ONCE (slow), reuse them for every document
 # ---------------------------------------------------------------
+_init_started = time.monotonic()
 s3 = boto3.client("s3", region_name=REGION, endpoint_url=ENDPOINT)
 converter = DocumentConverter()
 tokenizer = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")
@@ -117,6 +121,7 @@ else:
 # Map step (long documents): plain text notes, short answers so the token budget holds
 openrouter_map_llm = openrouter.map_model()
 map_llm = bedrock_llm.with_fallbacks([openrouter_map_llm]) if bedrock_llm else openrouter_map_llm
+print(f"TIMINGS init_seconds={time.monotonic() - _init_started:.1f} (Docling + tokenizer + clients, once per cold start)")
 
 
 # ---------------------------------------------------------------
@@ -187,50 +192,80 @@ def make_notes(text):
     return response.content
 
 
-def summarize(chunks, style):
+def summarize(chunks, style, note_cache=None, timings=None):
+    timings = timings or Timings()
     texts = list(chunks)
-    total = sum(estimate_tokens(t, count_tokens) for t in texts)
+    with timings.stage("token_estimation"):
+        sizes = [estimate_tokens(t, count_tokens) for t in texts]   # counted ONCE, reused by the map batches
+    total = sum(sizes)
+    timings.set(chunks=len(texts), est_tokens=total)
 
     # Small document: one call, exactly as before
     if total <= FINAL_MAX:
-        return final_summary("\n\n".join(texts), style)
+        timings.set(map_calls=0)
+        with timings.stage("reduce"):
+            return final_summary("\n\n".join(texts), style)
 
     # Big document: notes per part (map), then one summary of the notes (reduce)
     print(f"large document (~{total} tokens): map-reduce")
-    return summarize_large(
-        texts,
-        map_invoke=make_notes,
-        final_invoke=lambda notes: final_summary(
-            notes, style,
-            intro="These notes were written, in order, from the consecutive parts of ONE long document. "
-                  "Summarize the whole document:"),
-        count_tokens=count_tokens,
-    )
+    stats = {}
+    try:
+        return summarize_large(
+            texts,
+            map_invoke=make_notes,
+            final_invoke=lambda notes: final_summary(
+                notes, style,
+                intro="These notes were written, in order, from the consecutive parts of ONE long document. "
+                      "Summarize the whole document:"),
+            count_tokens=count_tokens,
+            sizes=sizes,
+            note_cache=note_cache,
+            stats=stats,
+        )
+    finally:
+        timings.add("map", stats.get("map_seconds", 0.0))
+        timings.add("reduce", stats.get("reduce_seconds", 0.0))
+        timings.set(map_calls=stats.get("map_calls", 0))
 
 
 # ---------------------------------------------------------------
 # The whole job
 # ---------------------------------------------------------------
-def process(s3_key, style="concise"):
+def extract_chunks(s3_key, timings):
+    """S3 -> Docling -> chunks (the slow part)."""
+    # The temporary folder (and the downloaded file) is deleted automatically at the end,
+    # even if something fails. On Lambda, /tmp is small and is reused between jobs.
+    with tempfile.TemporaryDirectory() as folder:
+        with timings.stage("s3_download"):
+            path = download_from_s3(s3_key, folder)
+        with timings.stage("docling_convert"):     # includes OCR and table recognition
+            doc = read_document(path)
+        with timings.stage("chunking"):
+            return make_chunks(doc)
+
+
+def process(s3_key, style="concise", job_id=None, timings=None):
+    """job_id (optional): turns on the temporary S3 cache, so a job that is picked up again does not repeat
+    finished stages. timings (optional): a timing.Timings that collects the stage durations."""
     # Check the style first: fail fast, before the slow download and Docling work
     if style not in STYLES:
         raise ValueError(f"Unknown style {style!r}. Use one of: {', '.join(STYLES)}")
 
-    # The temporary folder (and the downloaded file) is deleted automatically at the end,
-    # even if something fails. On Lambda, /tmp is small and is reused between jobs.
-    with tempfile.TemporaryDirectory() as folder:
-        path = download_from_s3(s3_key, folder)
-        doc = read_document(path)
+    timings = timings or Timings()
+    job_cache = JobCache(s3, BUCKET, job_id) if job_id else None
 
-    chunks = make_chunks(doc)
-    print(f"{len(chunks)} chunks")
-    return summarize(chunks, style)
+    chunks = job_cache.get_chunks() if job_cache else None
+    if chunks is not None:
+        print(f"{len(chunks)} chunks (from cache, download and Docling skipped)")
+        timings.set(chunks_from_cache=True)
+    else:
+        chunks = extract_chunks(s3_key, timings)
+        print(f"{len(chunks)} chunks")
+        if job_cache:
+            job_cache.put_chunks(chunks)
+    return summarize(chunks, style, note_cache=job_cache, timings=timings)
 
 
-if __name__ == "__main__":
-    s3_key = sys.argv[1]
-    style = sys.argv[2] if len(sys.argv) > 2 else "concise"   # optional 2nd argument
-    summary = process(s3_key, style)
-    print("\nOverview:", summary.overview)        # use it like a normal Python object
-    print("\nJSON (what we will save to PostgreSQL):")
-    print(summary.model_dump_json(indent=2))
+def cleanup_cache(job_id):
+    """Delete the temporary S3 cache of a finished job. Never raises (see cache.JobCache.cleanup)."""
+    return JobCache(s3, BUCKET, job_id).cleanup()
