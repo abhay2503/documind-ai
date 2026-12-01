@@ -31,8 +31,10 @@ if args.reduce_model:
     os.environ["OPENROUTER_REDUCE_MODEL"] = args.reduce_model
 os.environ.setdefault("S3_BUCKET_NAME", "benchmark-not-used")   # s3_main needs it at import; we never call S3
 
-import s3_main  # noqa: E402  (loads Docling once: the init time is printed here)
+import s3_main  # noqa: E402
 from timing import Timings  # noqa: E402
+
+s3_main.load_models()   # loads Docling once: the load time is printed here
 
 results = []
 for path in args.files:

@@ -16,13 +16,8 @@ import time
 
 import boto3
 from botocore.exceptions import ClientError
-from docling.chunking import HybridChunker
-from docling.document_converter import DocumentConverter
 from dotenv import load_dotenv
-from langchain_aws import ChatBedrockConverse
 from pydantic import BaseModel, Field
-from hierarchical.postprocessor import ResultPostprocessor   # pip: docling-hierarchical-pdf
-from transformers import AutoTokenizer
 
 import openrouter
 from cache import JobCache
@@ -39,21 +34,15 @@ REGION = os.environ.get("AWS_REGION", "ap-south-1")
 ENDPOINT = os.environ.get("LOCAL_AWS_ENDPOINT") or None   # LocalStack locally, empty on real AWS
 BEDROCK_MODEL_ID = os.environ.get("BEDROCK_MODEL_ID", "")    # empty = use OpenRouter only
 
-# ---------------------------------------------------------------
-# Create clients and load AI models ONCE (slow), reuse them for every document
-# ---------------------------------------------------------------
-_init_started = time.monotonic()
+# The S3 client is cheap, so it is created at import time.
 s3 = boto3.client("s3", region_name=REGION, endpoint_url=ENDPOINT)
-converter = DocumentConverter()
-tokenizer = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")
-chunker = HybridChunker(tokenizer=tokenizer, max_tokens=512, merge_peers=True)
 
-if BEDROCK_MODEL_ID:
-    # Main model: Claude on AWS Bedrock (no endpoint_url: Bedrock is always real AWS, never LocalStack)
-    # No temperature: the newest Claude models only accept the default sampling settings
-    bedrock_llm = ChatBedrockConverse(model=BEDROCK_MODEL_ID, region_name=REGION)
-else:
-    bedrock_llm = None
+# The heavy models (Docling, tokenizer, LLM clients) are set by load_models() on the FIRST job.
+# Why: Lambda gives the import (startup) only 10 seconds, and loading Docling takes longer.
+# A job has the full 15 minutes; warm Lambda calls reuse what is already loaded.
+converter = tokenizer = chunker = ResultPostprocessor = None
+bedrock_llm = structured_llm = map_llm = None
+_models_loaded = False
 
 # ---------------------------------------------------------------
 # System prompt = the rules the model must always follow
@@ -106,22 +95,49 @@ STYLES = {
 }
 
 
-# OpenRouter (reads OPENROUTER_API_KEY, OPENROUTER_MAP_MODEL, OPENROUTER_REDUCE_MODEL from .env)
-# Final / reduce call: must answer with a SummaryResult (strict json_schema) instead of free text
-openrouter_structured = openrouter.reduce_model(SummaryResult)
+def load_models():
+    """Load Docling, the tokenizer and the LLM clients ONCE. Does nothing if they are already loaded."""
+    global _models_loaded, converter, tokenizer, chunker, ResultPostprocessor
+    global bedrock_llm, structured_llm, map_llm
+    if _models_loaded:
+        return
+    started = time.monotonic()
 
-if bedrock_llm:
-    # Try Bedrock first. If it fails (throttled, down, timeout...), LangChain calls OpenRouter instead.
-    # json_schema = Bedrock's native JSON output (newer Claude models reject the old "forced tool" way)
-    bedrock_structured = bedrock_llm.with_structured_output(SummaryResult, method="json_schema")
-    structured_llm = bedrock_structured.with_fallbacks([openrouter_structured])
-else:
-    structured_llm = openrouter_structured
+    from docling.chunking import HybridChunker
+    from docling.document_converter import DocumentConverter
+    from hierarchical.postprocessor import ResultPostprocessor   # pip: docling-hierarchical-pdf
+    from langchain_aws import ChatBedrockConverse
+    from transformers import AutoTokenizer
 
-# Map step (long documents): plain text notes, short answers so the token budget holds
-openrouter_map_llm = openrouter.map_model()
-map_llm = bedrock_llm.with_fallbacks([openrouter_map_llm]) if bedrock_llm else openrouter_map_llm
-print(f"TIMINGS init_seconds={time.monotonic() - _init_started:.1f} (Docling + tokenizer + clients, once per cold start)")
+    converter = DocumentConverter()
+    tokenizer = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")
+    chunker = HybridChunker(tokenizer=tokenizer, max_tokens=512, merge_peers=True)
+
+    if BEDROCK_MODEL_ID:
+        # Main model: Claude on AWS Bedrock (no endpoint_url: Bedrock is always real AWS, never LocalStack)
+        # No temperature: the newest Claude models only accept the default sampling settings
+        bedrock_llm = ChatBedrockConverse(model=BEDROCK_MODEL_ID, region_name=REGION)
+    else:
+        bedrock_llm = None
+
+    # OpenRouter (reads OPENROUTER_API_KEY, OPENROUTER_MAP_MODEL, OPENROUTER_REDUCE_MODEL from .env)
+    # Final / reduce call: must answer with a SummaryResult (strict json_schema) instead of free text
+    openrouter_structured = openrouter.reduce_model(SummaryResult)
+
+    if bedrock_llm:
+        # Try Bedrock first. If it fails (throttled, down, timeout...), LangChain calls OpenRouter instead.
+        # json_schema = Bedrock's native JSON output (newer Claude models reject the old "forced tool" way)
+        bedrock_structured = bedrock_llm.with_structured_output(SummaryResult, method="json_schema")
+        structured_llm = bedrock_structured.with_fallbacks([openrouter_structured])
+    else:
+        structured_llm = openrouter_structured
+
+    # Map step (long documents): plain text notes, short answers so the token budget holds
+    openrouter_map_llm = openrouter.map_model()
+    map_llm = bedrock_llm.with_fallbacks([openrouter_map_llm]) if bedrock_llm else openrouter_map_llm
+
+    _models_loaded = True
+    print(f"TIMINGS models_load_seconds={time.monotonic() - started:.1f} (Docling + tokenizer + clients, once per cold start)")
 
 
 # ---------------------------------------------------------------
@@ -251,6 +267,7 @@ def process(s3_key, style="concise", job_id=None, timings=None):
     if style not in STYLES:
         raise ValueError(f"Unknown style {style!r}. Use one of: {', '.join(STYLES)}")
 
+    load_models()   # first job on this worker: loads Docling and the clients (later jobs: nothing to do)
     timings = timings or Timings()
     job_cache = JobCache(s3, BUCKET, job_id) if job_id else None
 

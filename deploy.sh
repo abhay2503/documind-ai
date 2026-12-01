@@ -103,9 +103,10 @@ json.dump({"Variables": variables}, open(sys.argv[1], "w"))
 EOF
 
 # ---------------------------------------------------------------
-# 4. Lambda function (8 GB memory = more CPU for Docling/OCR, 15 min = Lambda maximum)
+# 4. Lambda function (3008 MB = the limit of this AWS account for now; more memory = more CPU for Docling/OCR.
+#    8192 MB is refused until AWS raises the account memory limit. 15 min = Lambda maximum)
 # ---------------------------------------------------------------
-SETTINGS=(--role $ROLE_ARN --memory-size 8192 --timeout 900 --ephemeral-storage Size=2048
+SETTINGS=(--role $ROLE_ARN --memory-size 3008 --timeout 900 --ephemeral-storage Size=2048
           --environment file://$ENV_FILE)
 
 if aws lambda get-function --function-name $FUNCTION >/dev/null 2>&1; then
