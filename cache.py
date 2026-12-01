@@ -54,13 +54,20 @@ class JobCache:
             return False
 
     # ---- extracted content ------------------------------------------
-    def get_chunks(self):
+    def get_chunks(self, version=None):
+        """Cached chunks, or None. With a version: only chunks saved with that same version (for example the
+        extraction mode), so chunks made by a different extractor are never reused."""
         data = self._read(self.prefix + "chunks.json")
+        if version is not None and (not isinstance(data, dict) or data.get("version") != version):
+            return None
         chunks = data.get("chunks") if isinstance(data, dict) else None
         return chunks if isinstance(chunks, list) and all(isinstance(c, str) for c in chunks) else None
 
-    def put_chunks(self, chunks):
-        self._write(self.prefix + "chunks.json", {"chunks": list(chunks)})
+    def put_chunks(self, chunks, version=None):
+        body = {"chunks": list(chunks)}
+        if version is not None:
+            body["version"] = version
+        self._write(self.prefix + "chunks.json", body)
 
     # ---- map notes (the note_cache used by mapreduce.summarize_large) ----
     def _note_key(self, round_number, number):

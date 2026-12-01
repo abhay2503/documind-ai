@@ -1,118 +1,117 @@
-# PDF extraction and processing: phased plan
+# PDF processing: phased plan (working file, not committed)
 
-Source: the investigation report (PDF routing, SQS, cost). Nothing in this file is implemented unless its
-status says so. We run one phase at a time. Each task states the file, the exact change, why, what it can
-affect, and how it is verified. After each task we stop, explain the change, and wait for approval.
+We run one phase at a time. Each task says which file changes, what changes, why, and how we check it.
+After each phase we stop, explain the change, and wait for approval.
 
-**Numbering:** this plan renumbers the investigation report. The report's "Phase 0" is Phase 1 here, so
-"start with phase 1" means the blockers below.
+## Decision
 
-## Rules for every phase
+**Don't make Docling faster for every document. Stop calling it when we don't need it.**
+Digital PDFs take a fast text path (Poppler `pdftotext`). Docling runs only for scanned pages and complex layouts.
+Docling stays in the project.
 
-- One task at a time. Explain the change before editing. Wait for approval before the next task.
-- No changes to MapReduce, SQS, or the extraction pipeline unless the phase says so.
-- No new abstractions unless a task names one.
-- Never print or copy secret values (`.env`, `.env.example`, `.env.prod`). Refer to them by variable name only.
-- Run the existing tests after every code change: `uv run pytest -q` (currently 96 passing).
-- Commit only after the diff has been shown and approved.
+Why: Docling is about 3.5 min for a 5-page digital PDF on Lambda. OCR is not the cost (tested: 4 digital PDFs gave identical
+chunks with OCR on and off), so tuning Docling would not fix it. `pdftotext` takes milliseconds.
+
+## Fixed rules (do not change)
+
+- Summary output, prompts, JSON schema and business logic stay exactly as they are.
+- MapReduce is not modified. Its input is the same as today: a list of chunk texts.
+- Final summary stays as it is (Qwen via OpenRouter, with the same schema).
+- No LLM classifier, no Semantic Router, no AI agent.
+- No new infrastructure (no upload Lambda, no S3 event trigger).
+
+## Known issues
+
+| Issue | Status |
+|---|---|
+| Worker failed at startup (10 s limit) | Fixed in Phase 1 (commit `af59bde`) |
+| First start after each deploy can time out at 10 s; Lambda retries and the retry works | Accepted. Revisit with provisioned concurrency only if it hurts users |
+| Stuck job waits about 90 min after a Lambda kill (SQS visibility 5400 s) | Phase 5 |
+| Docling slow on digital PDFs (about 3.5 min for 5 pages) | Solved by routing (Phases 2–4), not by tuning Docling |
 
 ## Status
 
 | Phase | Goal | Status |
 |---|---|---|
-| 1 | Blockers: image builds with all modules, no secrets in commits | Not started |
-| 2 | Measure: can Docling skip OCR on digital PDFs without changing output? | Not started |
-| 3 | Shadow mode: page router that logs its decisions, changes no output | Not started |
-| 4 | Live routing: digital and scanned pages take different paths | Not started |
-| 5 | Queue hardening: stuck jobs and DLQ visibility | Not started |
-| 6 | Optional: Textract or Claude vision for scanned pages | Not started (only if Phase 2-3 data needs it) |
+| 1 | Worker runs in AWS (image fixed, lazy model load, 3008 MB) | Done (`62fd239`, `af59bde`) |
+| 2 | Inspection module: decide per page, deterministic rules | Done (`pdf_inspection.py`, 16 tests; not committed) |
+| 3 | Digital text path behind a flag (default off), same chunk format | Not started |
+| 4 | Verify: same summary from both paths on the test PDFs | Not started |
+| 5 | Turn it on: Poppler in the image, deploy | Not started |
+| 6 | Queue hardening (visibility timeout, DLQ alarm) | Not started |
 
 ---
 
-## Before Phase 1: commit the current work (needs your OK)
+## Phase 2: inspection module
 
-13 files are staged (828 insertions, 77 deletions). They are the MapReduce, cache, timing, handler and test
-changes from earlier. Nothing new is changed here.
+Goal: one reusable module that looks at a PDF and returns, for each page, `digital`, `scanned` or `complex`, plus an
+overall route for the document. Uncertain cases go to Docling (the fallback).
 
-**Blocker:** `.env.example` is staged with a real OpenRouter key in place of the placeholder. It must not be
-committed. The fix is to restore the placeholder line (`your-openrouter-key-here`) before committing, and
-keep the other staged lines. This only touches a placeholder, so it is safe to do now. Key rotation stays with you.
+| Task | File | Change | Check |
+|---|---|---|---|
+| 2.1 | `pdf_inspection.py` (new, top level like the other modules) | `inspect_pdf(path)` runs `pdfinfo` and `pdftotext` per page. Returns page count, words per page, images per page, and a route per page | Unit tests on the sample PDFs |
+| 2.2 | `pdf_inspection.py` | Rules: a page is `digital` if it has enough real words (not only numbers, headers or footers) and no large image covering it; `scanned` if it has almost no text but images; `complex` if table-like layout is detected (simple heuristic, tested); otherwise `uncertain` | Test set below |
+| 2.3 | `pdf_inspection.py` | Document route: `text` only if every page is `digital`; otherwise `docling` (mixed and uncertain documents go to Docling for now) | Test set below |
+| 2.4 | `tests/test_pdf_inspection.py` (new) | Tests for each rule and the document route | `uv run pytest -q` |
 
-Plan: restore the placeholder in `.env.example`, run the tests, show the file list and the diff summary,
-commit only after your OK, with the attribution line from the system reminder.
+Threshold rule: no threshold is accepted without a test. Each threshold is written down with the file that
+justified it (the test set).
 
----
+Test set: the 4 digital PDFs we have (`samples/small.pdf` and the 3 session 4 PDFs), plus any scanned, table-heavy and
+mixed PDFs you provide. The 4 digital ones must all come out `text`.
 
-## Phase 1: blockers
+## Phase 3: digital text path (behind a flag)
 
-Goal: the Docker image starts, and no secret is committed.
+Goal: `pdftotext`-based extraction for `text` documents, producing chunks in the same format as today
+(`list[str]`, each chunk starts with its headings).
 
-### Task 1.1: Add the missing modules to the Dockerfile COPY line
+| Task | File | Change | Check |
+|---|---|---|---|
+| 3.1 | `extraction_text.py` (new) | Runs `pdftotext -layout` per page; removes repeated headers and footers and bare page numbers; splits into chunks of about 512 tokens by paragraph | Chunks look right on the 4 digital PDFs |
+| 3.2 | `s3_main.py` (`extract_chunks`) | If env `EXTRACTION_ROUTER=on` and the document route is `text`, use 3.1; otherwise the current Docling path. Default: off | Same result with flag off as before |
+| 3.3 | `Dockerfile` | Copy `pdf_inspection.py` and `extraction_text.py` into the image (the same mistake as Phase 1: missing modules fail at startup) | Module import check inside the image |
 
-- **File:** `ai/Dockerfile`, line 42.
-- **Change:** the line `COPY s3_main.py db.py handler.py errors.py mapreduce.py openrouter.py ${LAMBDA_TASK_ROOT}/`
-  gets `cache.py timing.py` added.
-- **Why:** `s3_main.py` imports `cache` and `timing`. Without them the Lambda fails at cold start with
-  `ModuleNotFoundError`.
-- **Could affect:** only the image contents. No Python code changes. `.dockerignore` does not exclude either file.
-- **Verify:** `grep` the line, then the build in Task 1.2 and the module check in Task 1.3.
+**Open decision (before 3.1):** digital PDFs have no heading structure from `pdftotext`. The summarizer's prompt says
+chunks start with their section headings. Options:
+- **A:** `pdftotext` text, chunks start with the page number ("Page 3"). Simplest. Headings are lost, so the
+  summary may be less structured. Must be checked in Phase 4.
+- **B:** Detect headings from font size in `pdftotext -bbox` output. More work, closer to the current output.
 
-### Task 1.2: Build the image
+I recommend A first, check the result in Phase 4, and add B only if the summaries are worse.
 
-- **File:** none changed. Command: `docker build -t documind-ai:phase1 .` from `ai/`.
-- **Why:** the Dockerfile change is only proven once the build passes.
-- **Could affect:** local Docker disk (about 5 GB per image). The build takes 10–15 minutes.
-- **Verify:** the build finishes. The built-in "build check" step passes (it runs Docling on `samples/small.pdf`).
+## Phase 4: verify before turning it on
 
-### Task 1.3: Check that every module is inside the image
+Goal: same summary from both paths, or a clear reason to accept the difference.
 
-- **File:** none changed. Command: run the image with `python -c` and import each module.
-- **Why:** a successful build doesn't prove the Lambda's import path works.
-- **Could affect:** nothing; it runs in a throwaway container.
-- **Verify:** `docker run --rm --entrypoint python documind-ai:phase1 -c "import handler, s3_main, cache, timing, mapreduce, errors, openrouter, db"`
-  exits 0. Then `ls /var/task` shows `cache.py` and `timing.py`.
+| Task | File | Change | Check |
+|---|---|---|---|
+| 4.1 | `scripts/compare_extraction.py` (new, not used by the worker) | Runs the Docling path and the text path on each test PDF and writes both chunk lists and both summaries to JSON | Runs on all test PDFs |
+| 4.2 | none | We compare the summaries side by side (you read them) | Your decision |
 
-### Task 1.4: Restore the placeholder in `.env.example` and commit
+If the text path is worse on structure but still correct, we accept it. If it invents or drops facts, we fix Phase 3 first.
 
-- **File:** `ai/.env.example`, the `OPENROUTER_API_KEY` line only.
-- **Change:** the value goes back to `your-openrouter-key-here`. Everything else stays as staged.
-- **Why:** the key must not be committed. Other secrets in this repo are read from `.env` and are never committed.
-- **Could affect:** anyone who copies `.env.example` to `.env` still has to fill in a key, as they did before.
-- **Verify:** `git diff --cached -- .env.example` shows no `sk-or-` string. Then `uv run pytest -q` passes.
-- **Gate:** commit only after you approve the file list and the diff summary.
+## Phase 5: turn it on
 
-## Phase 2: measure (planned, not started)
+Goal: the router is live in AWS.
 
-Goal: find out whether Docling can run with `do_ocr=False` on digital PDFs without changing the output.
+| Task | File | Change | Check |
+|---|---|---|---|
+| 5.1 | `Dockerfile` | Install Poppler (`pdftotext`, `pdfinfo`) in the image. Check the base image's package manager first | `pdftotext -v` runs in the image |
+| 5.2 | `deploy.sh` | Set `EXTRACTION_ROUTER=on` in the Lambda environment (keep it switchable) | Deploy, then one real job |
+| 5.3 | `s3_main.py` (`JobCache`) | Store an extraction version with cached chunks, so old chunks from Docling are not used by the new path (and the reverse) | Test: changing the version re-extracts |
 
-- Task 2.1: write `scripts/compare_ocr.py` (new, not used by the worker) that converts a PDF twice and compares
-  chunk text and word counts.
-- Task 2.2: run it on a labelled set of digital PDFs (you provide the files).
-- Task 2.3: decide from the results whether to continue.
+Rollback: set `EXTRACTION_ROUTER=off` and redeploy the config. No code change needed.
 
-## Phase 3: shadow mode (planned, not started)
+## Phase 6: queue hardening (small, independent)
 
-Goal: a page router that logs its decision for each page, and changes no output.
+| Task | File | Change | Check |
+|---|---|---|---|
+| 6.1 | `api/serverless.yml` | `SQS_VISIBILITY_TIMEOUT_SECONDS` default 5400 → 1000 (must stay above the 900 s Lambda timeout) | Node API deploy |
+| 6.2 | AWS CloudWatch | Alarm when the DLQ has any message | Test message triggers it |
 
-- Task 3.1: new `extraction/router.py` with the deterministic rules (pdfinfo, per-page pdftotext word count).
-- Task 3.2: log the route next to the Docling output. Compare on the labelled set.
-- Task 3.3: tune thresholds against the labelled set.
+## Not planned
 
-## Phase 4: live routing (planned, not started)
-
-Goal: digital pages take the fast path, scanned and complex pages stay on Docling.
-
-- Task 4.1: add Poppler to the image (needs its own build check).
-- Task 4.2: chunk normalizer, so every route produces the same `list[str]` with headings.
-- Task 4.3: store an extractor version in the S3 chunk cache, so old cached chunks are not reused.
-
-## Phase 5: queue hardening (planned, not started)
-
-Goal: a killed Lambda doesn't leave a job stuck for 90 minutes; DLQ messages are visible.
-
-- Task 5.1: set `SQS_VISIBILITY_TIMEOUT_SECONDS` to about 1000 (above the 900 s Lambda timeout) in `api/serverless.yml`.
-- Task 5.2: add a CloudWatch alarm on the DLQ depth.
-
-## Phase 6: optional (planned, not started)
-
-- Textract or Claude vision for scanned pages, only if Phase 2–3 data shows scanned pages are the bottleneck.
+- Textract and Claude Vision for scanned pages. Scanned pages stay on Docling (with OCR). Revisit only if scanned files
+  are common in your data and the Docling result is poor.
+- Per-page mixing inside one document. Mixed documents go to Docling as a whole for now. Revisit after Phase 5 if
+  mixed files are common.

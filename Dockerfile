@@ -8,6 +8,9 @@ FROM public.ecr.aws/lambda/python:3.12
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /bin/uv
 
+# Poppler (pdftotext, pdfinfo, pdfimages): used by the digital text path and the PDF inspection (Phase 3-5)
+RUN dnf install -y poppler-utils && dnf clean all && pdftotext -v 2>&1 | head -1
+
 # 1) Install the Python packages (exact versions from uv.lock, CPU-only torch)
 COPY pyproject.toml uv.lock /build/
 RUN cd /build \
@@ -39,7 +42,7 @@ print('build check:', len(DocumentConverter().convert('/check/small.pdf').docume
  && rm -rf /check /tmp/.cache
 
 # 5) Our code (last, because it changes most often -> faster rebuilds)
-COPY s3_main.py db.py handler.py errors.py mapreduce.py openrouter.py cache.py timing.py ${LAMBDA_TASK_ROOT}/
+COPY s3_main.py db.py handler.py errors.py mapreduce.py openrouter.py cache.py timing.py pdf_inspection.py extraction_text.py ${LAMBDA_TASK_ROOT}/
 
 # Lambda calls handler.py -> handler(event, context)
 CMD ["handler.handler"]

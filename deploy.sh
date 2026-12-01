@@ -93,6 +93,8 @@ variables = {
     # Map-reduce tuning (same defaults as the code). MAX_MAP_CALLS is fixed at 12 in mapreduce.py.
     "MAP_WORKERS": ai.get("MAP_WORKERS") or "4",
     "MAP_BATCH_CEILING": ai.get("MAP_BATCH_CEILING") or "8000",
+    # Digital text path (pdftotext). Default OFF: the router is turned on only after Phase 4 review.
+    "EXTRACTION_ROUTER": ai.get("EXTRACTION_ROUTER") or "off",
     "DB_HOST": api["DB_HOST"], "DB_PORT": api["DB_PORT"], "DB_USER": api["DB_USER"],
     "DB_PASSWORD": api["DB_PASSWORD"], "DB_NAME": api["DB_NAME"], "DB_SSLMODE": "require",
 }

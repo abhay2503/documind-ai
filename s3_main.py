@@ -20,8 +20,11 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 import openrouter
+import extraction_text
 from cache import JobCache
+from errors import EmptyExtractionError
 from mapreduce import FINAL_MAX, estimate_tokens, summarize_large
+from pdf_inspection import inspect_pdf
 from timing import Timings
 
 # ---------------------------------------------------------------
@@ -169,8 +172,42 @@ def read_document(path):
 # ---------------------------------------------------------------
 # STEP 2: DoclingDocument -> HybridChunker -> chunks
 # ---------------------------------------------------------------
+MISSED_CHUNK_WORDS = 250   # size of the extra chunks made from text the chunker did not place
+
+
 def make_chunks(doc):
-    return [chunker.serialize(chunk=chunk) for chunk in chunker.chunk(dl_doc=doc)]
+    chunks = list(chunker.chunk(dl_doc=doc))
+    return [chunker.serialize(chunk=chunk) for chunk in chunks] + text_outside_chunks(doc.texts, chunks)
+
+
+def text_outside_chunks(items, chunks):
+    """Text that sits INSIDE a picture (for example OCR text on a scanned page): Docling's chunker never visits
+    it, so it is added here as extra chunks grouped by page. Without this, that text is silently lost.
+    Body text, headings and page headers/footers are already handled by the chunker and are left alone."""
+    covered = {item.self_ref for chunk in chunks for item in chunk.meta.doc_items}
+    by_page = {}
+    for item in items:
+        inside_picture = item.parent is not None and item.parent.cref.startswith("#/pictures/")
+        if not inside_picture or item.self_ref in covered or not item.text.strip():
+            continue
+        page = item.prov[0].page_no if item.prov else 0
+        by_page.setdefault(page, []).append(item.text.strip())
+
+    extra = []
+    for page in sorted(by_page):
+        words = " ".join(by_page[page]).split()
+        for start in range(0, len(words), MISSED_CHUNK_WORDS):
+            piece = " ".join(words[start:start + MISSED_CHUNK_WORDS])
+            extra.append(f"Page {page}:\n{piece}")
+    return extra
+
+
+def check_not_empty(chunks, method="docling"):
+    """Stop before any summary is made from nothing (for example a PDF of photos only). Logs how it was made."""
+    words = sum(len(chunk.split()) for chunk in chunks)
+    print(f"extraction: method={method} chunks={len(chunks)} words={words}")
+    if words == 0:
+        raise EmptyExtractionError(f"no text extracted (method={method}, chunks={len(chunks)}, words=0)")
 
 
 # ---------------------------------------------------------------
@@ -247,17 +284,30 @@ def summarize(chunks, style, note_cache=None, timings=None):
 # ---------------------------------------------------------------
 # The whole job
 # ---------------------------------------------------------------
+def text_route_on():
+    """EXTRACTION_ROUTER=on turns the digital text path on. Anything else (or missing) = Docling for everything."""
+    return os.environ.get("EXTRACTION_ROUTER", "off").strip().lower() == "on"
+
+
 def extract_chunks(s3_key, timings):
-    """S3 -> Docling -> chunks (the slow part)."""
+    """S3 -> chunks. Digital text goes through pdftotext (only when the router is on); everything else through
+    Docling (the slow part). Returns (chunks, method) where method is "text" or "docling"."""
     # The temporary folder (and the downloaded file) is deleted automatically at the end,
     # even if something fails. On Lambda, /tmp is small and is reused between jobs.
     with tempfile.TemporaryDirectory() as folder:
         with timings.stage("s3_download"):
             path = download_from_s3(s3_key, folder)
+        if text_route_on() and path.endswith(".pdf"):
+            with timings.stage("inspection"):
+                inspection = inspect_pdf(path)
+            print(f"inspection: route={inspection.route} ({inspection.reason})")
+            if inspection.route == "text":
+                with timings.stage("text_extraction"):
+                    return extraction_text.extract_text_chunks(path), "text"
         with timings.stage("docling_convert"):     # includes OCR and table recognition
             doc = read_document(path)
         with timings.stage("chunking"):
-            return make_chunks(doc)
+            return make_chunks(doc), "docling"
 
 
 def process(s3_key, style="concise", job_id=None, timings=None):
@@ -271,15 +321,18 @@ def process(s3_key, style="concise", job_id=None, timings=None):
     timings = timings or Timings()
     job_cache = JobCache(s3, BUCKET, job_id) if job_id else None
 
-    chunks = job_cache.get_chunks() if job_cache else None
+    # The cache is only reused by the same router setting, so a changed EXTRACTION_ROUTER never reuses old chunks
+    version = "router-on" if text_route_on() else "router-off"
+    chunks = job_cache.get_chunks(version) if job_cache else None
     if chunks is not None:
-        print(f"{len(chunks)} chunks (from cache, download and Docling skipped)")
+        print(f"{len(chunks)} chunks (from cache, download and extraction skipped)")
         timings.set(chunks_from_cache=True)
     else:
-        chunks = extract_chunks(s3_key, timings)
+        chunks, method = extract_chunks(s3_key, timings)
         print(f"{len(chunks)} chunks")
+        check_not_empty(chunks, method)   # before the cache: an empty result is never stored or summarized
         if job_cache:
-            job_cache.put_chunks(chunks)
+            job_cache.put_chunks(chunks, version)
     return summarize(chunks, style, note_cache=job_cache, timings=timings)
 
 

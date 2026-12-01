@@ -52,6 +52,17 @@ class DocumentTooLargeError(Exception):
     """Raised by our own code when a document is bigger than we can summarize within the limits."""
 
 
+class EmptyExtractionError(Exception):
+    """Raised when extraction finds no text at all (for example a PDF of photos only). Never summarize nothing."""
+
+
+EMPTY_EXTRACTION = Failure(
+    "EXTRACTION_EMPTY",
+    "We could not read any text from this document. If it contains only photos or scanned images, "
+    "please upload a PDF with selectable text.",
+)
+
+
 def classify(error: BaseException) -> Optional[Failure]:
     """Look at the error (and whatever it wraps) for an HTTP status from the LLM provider."""
     seen = set()
@@ -59,6 +70,8 @@ def classify(error: BaseException) -> Optional[Failure]:
         seen.add(id(error))
         if isinstance(error, DocumentTooLargeError):
             return TOO_LARGE
+        if isinstance(error, EmptyExtractionError):
+            return EMPTY_EXTRACTION
         status = getattr(error, "status_code", None)
         if status in _NON_RETRYABLE:
             return _NON_RETRYABLE[status]
