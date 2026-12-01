@@ -12,9 +12,20 @@ the authoritative Lambda figure is "Max Memory Used" in the REPORT line.
 """
 
 import json
+import os
 import resource
 import time
+import uuid
 from contextlib import contextmanager
+
+# Cold-start measurement: one id per Python process (= one Lambda execution environment).
+# A warm invocation reuses the same id; a fresh container gets a new one.
+ENV_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def startup_step(name, seconds):
+    """One searchable line per startup step, for CloudWatch. Each step is measured on its own (no totals inside)."""
+    print(f"[STARTUP_TIMING] {name}={seconds:.2f}s env={ENV_ID}")
 
 
 def peak_memory_mb():

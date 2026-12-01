@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+_MODULE_IMPORT_STARTED = time.perf_counter()   # cold-start timing: the imports below
+
 import boto3
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
@@ -25,7 +27,9 @@ from cache import JobCache
 from errors import EmptyExtractionError
 from mapreduce import FINAL_MAX, estimate_tokens, summarize_large
 from pdf_inspection import inspect_pdf
-from timing import Timings
+from timing import Timings, startup_step
+
+startup_step("s3_main_module_imports", time.perf_counter() - _MODULE_IMPORT_STARTED)
 
 # ---------------------------------------------------------------
 # Settings come from .env (never hardcoded in the code)
@@ -104,17 +108,36 @@ def load_models():
     global bedrock_llm, structured_llm, map_llm
     if _models_loaded:
         return
-    started = time.monotonic()
+    started = time.perf_counter()
+    step_started = started
+
+    def step(name):
+        # Each step is measured from the end of the previous one, so the steps add up to the total (no overlap)
+        nonlocal step_started
+        now = time.perf_counter()
+        startup_step(name, now - step_started)
+        step_started = now
+
+    import torch   # noqa: F401  (PyTorch: Docling and transformers need it; imported here so its time is measured)
+    step("pytorch_import")
 
     from docling.chunking import HybridChunker
+    step("docling_chunking_import")
     from docling.document_converter import DocumentConverter
+    step("docling_document_converter_import")
     from hierarchical.postprocessor import ResultPostprocessor   # pip: docling-hierarchical-pdf
+    step("hierarchical_postprocessor_import")
     from langchain_aws import ChatBedrockConverse
+    step("langchain_aws_import")
     from transformers import AutoTokenizer
+    step("transformers_import")
 
     converter = DocumentConverter()
+    step("document_converter_init")
     tokenizer = AutoTokenizer.from_pretrained("sentence-transformers/all-MiniLM-L6-v2")
+    step("tokenizer_init")
     chunker = HybridChunker(tokenizer=tokenizer, max_tokens=512, merge_peers=True)
+    step("hybrid_chunker_init")
 
     if BEDROCK_MODEL_ID:
         # Main model: Claude on AWS Bedrock (no endpoint_url: Bedrock is always real AWS, never LocalStack)
@@ -122,6 +145,7 @@ def load_models():
         bedrock_llm = ChatBedrockConverse(model=BEDROCK_MODEL_ID, region_name=REGION)
     else:
         bedrock_llm = None
+    step("bedrock_client_init")
 
     # OpenRouter (reads OPENROUTER_API_KEY, OPENROUTER_MAP_MODEL, OPENROUTER_REDUCE_MODEL from .env)
     # Final / reduce call: must answer with a SummaryResult (strict json_schema) instead of free text
@@ -134,13 +158,16 @@ def load_models():
         structured_llm = bedrock_structured.with_fallbacks([openrouter_structured])
     else:
         structured_llm = openrouter_structured
+    step("openrouter_reduce_client_init")
 
     # Map step (long documents): plain text notes, short answers so the token budget holds
     openrouter_map_llm = openrouter.map_model()
     map_llm = bedrock_llm.with_fallbacks([openrouter_map_llm]) if bedrock_llm else openrouter_map_llm
+    step("openrouter_map_client_init")
 
     _models_loaded = True
-    print(f"TIMINGS models_load_seconds={time.monotonic() - started:.1f} (Docling + tokenizer + clients, once per cold start)")
+    startup_step("total_load_models", time.perf_counter() - started)
+    print(f"TIMINGS models_load_seconds={time.perf_counter() - started:.1f} (Docling + tokenizer + clients, once per cold start)")
 
 
 # ---------------------------------------------------------------
@@ -158,8 +185,17 @@ def download_from_s3(key, folder):
 # ---------------------------------------------------------------
 # STEP 1: file -> Docling -> DoclingDocument
 # ---------------------------------------------------------------
+_first_convert_done = False
+
+
 def read_document(path):
+    global _first_convert_done
+    started = time.perf_counter()
     result = converter.convert(path)
+    if not _first_convert_done:
+        # The first conversion also loads Docling's layout/table models, so it is logged on its own
+        startup_step("docling_first_convert_incl_model_load", time.perf_counter() - started)
+        _first_convert_done = True
 
     # PDFs have no real "heading levels" inside them, so Docling makes every title
     # the same level. This fixes it (Chapter 1 > 1.1 > 1.1.1), like in the notebook.
